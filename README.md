@@ -24,15 +24,16 @@ git clone <your-repo-url> ths-buy-timer
 cd ths-buy-timer
 ```
 
-双击 **`setup.cmd`** 创建 `.venv` 并安装依赖，然后双击 **`start.cmd`** 启动。
+双击 **`setup.cmd`** 创建 `.venv`，然后双击 **`start.cmd`** 启动。
 
 也可以手动：
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\pythonw.exe app.py
 ```
+
+本工具只用 Python 标准库和 Tkinter，没有第三方依赖。
 
 ---
 

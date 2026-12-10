@@ -20,7 +20,7 @@
 ## 1. 启动
 
 ```powershell
-git clone https://github.com/<your-github-username>/ths-buy-timer.git
+git clone https://github.com/emulation12345/ths-buy-timer.git
 cd ths-buy-timer
 ```
 

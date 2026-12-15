@@ -25,6 +25,8 @@ class ScheduleConfig:
     dialog_hwnd: int
     button_hwnd: int
     confirm_pid: int = 0
+    target_process: str = "xiadan.exe"
+    retry_timeout_s: float = 30.0
     log_dir: str = "logs"
 
 
@@ -193,7 +195,105 @@ class Scheduler(threading.Thread):
             "ok",
         )
         self.emit("fired", target_ns=target, actual_ns=t0, err_ms=err)
-        self.emit("done", ok=True, message="已按时点击是(Y)")
+        self._watch_for_trading_window()
+
+    # ------------------------------------------------------------ 重试：交易时间片外
+    def _sleep_interruptible(self, seconds: float) -> bool:
+        """可中断 sleep；返回 False 表示已取消。"""
+        end = time.perf_counter() + seconds
+        while time.perf_counter() < end:
+            if self.abort_event.is_set():
+                return False
+            time.sleep(0.005)
+        return not self.abort_event.is_set()
+
+    def _wait_for_confirm(self, timeout: float) -> tuple | None:
+        end = time.perf_counter() + timeout
+        while time.perf_counter() < end:
+            if self.abort_event.is_set():
+                return None
+            found = winutil.find_confirm_dialog(self.cfg.target_process)
+            if found is not None:
+                return found
+            time.sleep(0.05)
+        return None
+
+    def _watch_for_trading_window(self) -> None:
+        """如果出现「当前时间不在交易时间片内」提示，自动重试。"""
+        deadline = time.perf_counter() + self.cfg.retry_timeout_s
+        retries = 0
+        confirm_closed_at = None
+        procs = tuple(dict.fromkeys((self.cfg.target_process, "hexin.exe")))
+
+        while time.perf_counter() < deadline:
+            if self.abort_event.is_set():
+                return self._aborted()
+
+            popup = winutil.find_not_trading_popup(procs)
+            if popup is not None:
+                retries += 1
+                self.emit("state", state="retrying", text=f"检测到交易时间提示，正在重试 {retries}")
+                self.log(
+                    f"检测到「当前时间不在交易时间片内」提示，第 {retries} 次重试",
+                    "warn",
+                )
+                popup_win, ok_btn = popup
+                if ok_btn is not None:
+                    winutil.send_button_click(ok_btn.hwnd)
+                    self.log("回车：已点击「确定」关闭提示")
+                else:
+                    winutil.send_key_message(popup_win.hwnd, winutil.VK_RETURN)
+                    self.log("回车：已向提示框发送 Enter")
+                if not self._sleep_interruptible(0.15):
+                    return
+
+                # 先看下单窗，用快捷键 B 重新拉起确认框
+                buy = winutil.find_buy_button(self.cfg.target_process)
+                if buy is not None:
+                    _buy_win, buy_btn = buy
+                    winutil.send_button_click(buy_btn.hwnd)
+                    self.log("快捷键 B：已点击「买入[B]」")
+                    if not self._sleep_interruptible(0.1):
+                        return
+
+                confirm = self._wait_for_confirm(2.0)
+                if confirm is None:
+                    self.log("重试：关闭提示后未出现确认框，继续等待", "warn")
+                    confirm_closed_at = None
+                    continue
+
+                _confirm_win, yes_btn = confirm
+                winutil.send_button_click(yes_btn.hwnd)
+                self.log(f"重试 {retries}：已再次点击「是(&Y)」")
+                confirm_closed_at = None
+                if not self._sleep_interruptible(0.1):
+                    return
+                continue
+
+            # 没有提示框
+            confirm_now = winutil.find_confirm_dialog(self.cfg.target_process)
+            if confirm_now is not None:
+                confirm_closed_at = None
+                if not self._sleep_interruptible(0.08):
+                    return
+                continue
+
+            # 确认框已关闭：等一小段时间看会不会冒出提示框
+            if confirm_closed_at is None:
+                confirm_closed_at = time.perf_counter()
+            if time.perf_counter() - confirm_closed_at < 0.6:
+                if not self._sleep_interruptible(0.08):
+                    return
+                continue
+            if winutil.find_not_trading_popup(procs) is None:
+                suffix = f"（自动重试 {retries} 次）" if retries else ""
+                self.log(f"提交成功{suffix}")
+                self.emit("state", state="done", text="提交成功")
+                self.emit("done", ok=True, message=f"已提交{suffix}")
+                return
+
+        self.log(f"重试超时（{self.cfg.retry_timeout_s:.0f}s），未确认提交成功", "error")
+        self.emit("done", ok=False, message="重试超时")
 
     def _aborted(self) -> None:
         self.log("已停止/取消，未点击按钮", "warn")

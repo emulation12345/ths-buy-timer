@@ -575,6 +575,7 @@ class App:
             dialog_hwnd=info.hwnd,
             button_hwnd=button.hwnd,
             confirm_pid=info.pid,
+            target_process=info.process,
             log_dir=str(LOG_DIR),
         )
         self.scheduler = Scheduler(cfg, self.events)
@@ -647,7 +648,9 @@ class App:
         if typ == "log":
             self._append_log(ev.get("text", ""), ev.get("level", "info"))
         elif typ == "state":
-            kind = {"waiting": "waiting", "firing": "firing"}.get(ev.get("state"), "waiting")
+            kind = {"waiting": "waiting", "firing": "firing", "retrying": "checking", "done": "done"}.get(
+                ev.get("state"), "waiting"
+            )
             self._set_status(ev.get("text", ""), kind)
         elif typ == "fired":
             self._set_status(f"已按 Y {ev.get('err_ms', 0.0):+.2f}ms", "done")

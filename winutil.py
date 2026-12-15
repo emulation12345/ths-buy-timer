@@ -63,6 +63,10 @@ user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BO
 user32.AttachThreadInput.restype = wintypes.BOOL
 user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 user32.SendMessageW.restype = ctypes.c_ssize_t
+user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.PostMessageW.restype = wintypes.BOOL
+user32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
+user32.MapVirtualKeyW.restype = wintypes.UINT
 user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
 user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
 
@@ -88,6 +92,10 @@ winmm.timeEndPeriod.argtypes = [wintypes.UINT]
 winmm.timeEndPeriod.restype = wintypes.UINT
 
 BM_CLICK = 0x00F5
+WM_KEYDOWN = 0x0100
+WM_KEYUP = 0x0101
+VK_RETURN = 0x0D
+VK_B = 0x42
 SW_RESTORE = 9
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
@@ -266,6 +274,78 @@ def send_button_click(button_hwnd: int) -> tuple[int, int]:
     user32.SendMessageW(int(button_hwnd), BM_CLICK, 0, 0)
     t1 = time.time_ns()
     return t0, t1
+
+
+def send_key_message(hwnd: int, vk: int) -> None:
+    """向窗口投递一次按键消息（用于回车/快捷键兜底）。"""
+    scan = user32.MapVirtualKeyW(vk, 0)
+    down = 1 | ((scan & 0xFF) << 16)
+    up = down | (1 << 30) | (1 << 31)
+    user32.PostMessageW(int(hwnd), WM_KEYDOWN, vk, down)
+    user32.PostMessageW(int(hwnd), WM_KEYUP, vk, up)
+
+
+def find_button(parent_hwnd: int, substrings: tuple[str, ...]) -> WindowInfo | None:
+    for child in enum_child_windows(parent_hwnd):
+        if not child.visible or "button" not in child.cls.lower():
+            continue
+        if not user32.IsWindowEnabled(child.hwnd):
+            continue
+        text = child.title.replace("&", "")
+        if any(s in text for s in substrings):
+            return child
+    return None
+
+
+def find_confirm_dialog(process: str = "xiadan.exe") -> tuple[WindowInfo, WindowInfo] | None:
+    """查找「委托确认」窗口和其中的「是(&Y)」按钮。"""
+    candidates = []
+    for win in find_windows(process):
+        if not (280 <= win.width <= 650 and 220 <= win.height <= 600):
+            continue
+        button = find_confirm_button(win.hwnd)
+        if button is not None:
+            candidates.append((win, button))
+    if not candidates:
+        return None
+    fg = foreground_hwnd_fast()
+    for win, button in candidates:
+        if root_hwnd(win.hwnd) == root_hwnd(fg):
+            return win, button
+    return min(candidates, key=lambda item: abs(item[0].width - 360) + abs(item[0].height - 300))
+
+
+def find_not_trading_popup(processes: tuple[str, ...] = ("xiadan.exe", "hexin.exe")) -> tuple[WindowInfo, WindowInfo | None] | None:
+    """检测「当前时间不在交易时间片内」提示框。"""
+    for process in processes:
+        for win in find_windows(process):
+            texts = [
+                child.title
+                for child in enum_child_windows(win.hwnd)
+                if "static" in child.cls.lower() and child.title
+            ]
+            joined = "\n".join(texts)
+            if "不在交易时间片" not in joined and "交易时间片内" not in joined:
+                continue
+            ok_btn = find_button(win.hwnd, ("确定", "回车", "OK"))
+            return win, ok_btn
+    return None
+
+
+def find_buy_button(process: str = "xiadan.exe") -> tuple[WindowInfo, WindowInfo] | None:
+    """查找下单窗里的「买入[B]」按钮。"""
+    candidates = []
+    for win in find_windows(process):
+        button = find_button(win.hwnd, ("买入",))
+        if button is not None:
+            candidates.append((win, button))
+    if not candidates:
+        return None
+    fg = foreground_hwnd_fast()
+    for win, button in candidates:
+        if root_hwnd(win.hwnd) == root_hwnd(fg):
+            return win, button
+    return min(candidates, key=lambda item: item[0].area)
 
 
 def root_hwnd(hwnd: int) -> int:

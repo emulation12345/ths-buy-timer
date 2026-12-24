@@ -7,17 +7,38 @@ import threading
 import time
 from datetime import datetime, timedelta
 
+# 北京时间自检得到的内部偏移：校准时间 = 本机 time.time_ns() + offset。
+# 只影响本工具，不修改 Windows 系统时钟。
+_OFFSET_NS = 0
+_OFFSET_LOCK = threading.Lock()
+
+
+def set_clock_offset_ns(offset_ns: int) -> None:
+    global _OFFSET_NS
+    with _OFFSET_LOCK:
+        _OFFSET_NS = int(offset_ns)
+
+
+def get_clock_offset_ns() -> int:
+    with _OFFSET_LOCK:
+        return _OFFSET_NS
+
+
+def now_ns() -> int:
+    """当前的北京时间（epoch ns，已应用启动自检得到的偏移）。"""
+    return time.time_ns() + get_clock_offset_ns()
+
 
 def fmt_clock(ns: int | None = None) -> str:
     if ns is None:
-        ns = time.time_ns()
+        ns = now_ns()
     dt = datetime.fromtimestamp(ns / 1e9)
     return dt.strftime("%H:%M:%S.") + f"{dt.microsecond // 1000:03d}"
 
 
 def fmt_datetime(ns: int | None = None) -> str:
     if ns is None:
-        ns = time.time_ns()
+        ns = now_ns()
     dt = datetime.fromtimestamp(ns / 1e9)
     return dt.strftime("%Y-%m-%d %H:%M:%S.") + f"{dt.microsecond // 1000:03d}"
 
@@ -56,7 +77,7 @@ def target_epoch_ns(text: str, now_ns: int | None = None) -> int | None:
     if parsed is None:
         return None
     if now_ns is None:
-        now_ns = time.time_ns()
+        now_ns = globals()["now_ns"]()
     h, mi, s, ms = parsed
     now = datetime.fromtimestamp(now_ns / 1e9)
     dt = now.replace(hour=h, minute=mi, second=s, microsecond=ms * 1000)
@@ -67,7 +88,7 @@ def target_epoch_ns(text: str, now_ns: int | None = None) -> int | None:
 
 
 def next_whole_minute_text(now: datetime | None = None) -> str:
-    now = now or datetime.now()
+    now = now or datetime.fromtimestamp(globals()["now_ns"]() / 1e9)
     nxt = (now + timedelta(minutes=1)).replace(second=0, microsecond=0)
     return nxt.strftime("%H:%M:%S.000")
 

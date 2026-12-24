@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 import winutil
-from timing import fmt_datetime, wait_until
+from timing import fmt_datetime, now_ns, wait_until
 
 
 @dataclass
@@ -126,8 +126,20 @@ class Scheduler(threading.Thread):
 
     def _run(self) -> None:
         cfg = self.cfg
+        # 如果到点时已经有「交易时间片外」提示，先处理掉再继续
+        existing = winutil.find_not_trading_popup()
+        if existing is not None:
+            self.log("启动时已存在「交易时间片外」提示，先关闭它", "warn")
+            _win, _btn = existing
+            if _btn is not None:
+                winutil.send_button_click(_btn.hwnd)
+            else:
+                winutil.send_key_message(_win.hwnd, winutil.VK_RETURN)
+            if not self._sleep_interruptible(0.15):
+                return self._aborted()
+
         target = cfg.target_ns
-        if target - time.time_ns() < 700_000_000:
+        if target - now_ns() < 700_000_000:
             self.log("目标时间距现在不足 0.7 秒，已取消", "error")
             self.emit("done", ok=False, message="目标时间太近")
             return
@@ -136,10 +148,10 @@ class Scheduler(threading.Thread):
             self.emit("done", ok=False, message="未找到是(Y)按钮")
             return
 
-        perf_target = time.perf_counter_ns() + (target - time.time_ns())
+        perf_target = time.perf_counter_ns() + (target - now_ns())
         self.log(
             f"已启动：目标 {fmt_datetime(target)}，{self._describe()}，"
-            f"距离 {(target-time.time_ns())/1e9:.3f}s"
+            f"距离 {(target-now_ns())/1e9:.3f}s"
         )
         self.emit("state", state="waiting", text="等待目标时间")
 
@@ -191,7 +203,7 @@ class Scheduler(threading.Thread):
         err = (t0 - target) / 1e6
         self.log(
             f"到点点击「是(&Y)」：计划 {fmt_datetime(target)}，发送 {fmt_datetime(t0)}，"
-            f"偏差 {err:+.2f}ms，BM_CLICK 返回耗时 {(t1-t0)/1e6:.2f}ms",
+            f"偏差 {err:+.2f}ms，PostMessage 返回耗时 {(t1-t0)/1e6:.2f}ms",
             "ok",
         )
         self.emit("fired", target_ns=target, actual_ns=t0, err_ms=err)
@@ -223,7 +235,7 @@ class Scheduler(threading.Thread):
         deadline = time.perf_counter() + self.cfg.retry_timeout_s
         retries = 0
         confirm_closed_at = None
-        procs = tuple(dict.fromkeys((self.cfg.target_process, "hexin.exe")))
+        procs = tuple(dict.fromkeys((self.cfg.target_process, "hexin.exe", "xiadan.exe")))
 
         while time.perf_counter() < deadline:
             if self.abort_event.is_set():

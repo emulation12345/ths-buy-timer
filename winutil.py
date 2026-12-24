@@ -267,11 +267,15 @@ def find_confirm_button(dialog_hwnd: int) -> WindowInfo | None:
 
 
 def send_button_click(button_hwnd: int) -> tuple[int, int]:
-    """向标准 Button 发送 BM_CLICK，不依赖前台窗口、鼠标位置和输入法。"""
+    """向标准 Button 投递 BM_CLICK（PostMessage，非阻塞）。
+
+    用 PostMessage 而不是 SendMessage：如果按钮回调里弹了模态对话框，
+    SendMessage 会一直阻塞到用户手动关掉，重试逻辑就永远轮不到执行。
+    """
     import time
 
     t0 = time.time_ns()
-    user32.SendMessageW(int(button_hwnd), BM_CLICK, 0, 0)
+    user32.PostMessageW(int(button_hwnd), BM_CLICK, 0, 0)
     t1 = time.time_ns()
     return t0, t1
 
@@ -315,20 +319,28 @@ def find_confirm_dialog(process: str = "xiadan.exe") -> tuple[WindowInfo, Window
     return min(candidates, key=lambda item: abs(item[0].width - 360) + abs(item[0].height - 300))
 
 
-def find_not_trading_popup(processes: tuple[str, ...] = ("xiadan.exe", "hexin.exe")) -> tuple[WindowInfo, WindowInfo | None] | None:
-    """检测「当前时间不在交易时间片内」提示框。"""
-    for process in processes:
-        for win in find_windows(process):
-            texts = [
-                child.title
-                for child in enum_child_windows(win.hwnd)
-                if "static" in child.cls.lower() and child.title
-            ]
-            joined = "\n".join(texts)
-            if "不在交易时间片" not in joined and "交易时间片内" not in joined:
-                continue
-            ok_btn = find_button(win.hwnd, ("确定", "回车", "OK"))
-            return win, ok_btn
+def find_not_trading_popup(processes: tuple[str, ...] | None = None) -> tuple[WindowInfo, WindowInfo | None] | None:
+    """检测「当前时间不在交易时间片内」提示框。
+
+    扫描所有可见顶层窗口（不限定进程），匹配窗口标题或任意子控件文本里的失败关键字，
+    再找到「确定」按钮。这样即使提示框属于别的进程、或文本控件类名不是 Static 也能命中。
+    """
+    keywords = ("提交失败", "交易时间片", "不在交易时间", "不允许委托", "交易时段", "非交易时间")
+    allowed = {p.lower() for p in processes} if processes else None
+    for win in enum_windows():
+        if not win.visible:
+            continue
+        if win.width < 100 or win.height < 80:
+            continue
+        if allowed and win.process not in allowed:
+            continue
+        parts = [win.title]
+        parts.extend(child.title for child in enum_child_windows(win.hwnd) if child.title)
+        joined = "\n".join(parts)
+        if not any(key in joined for key in keywords):
+            continue
+        ok_btn = find_button(win.hwnd, ("确定", "回车", "OK"))
+        return win, ok_btn
     return None
 
 

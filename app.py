@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import queue
 import sys
+import threading
 import time
 import tkinter as tk
 from datetime import datetime
@@ -18,7 +19,8 @@ from pathlib import Path
 import winutil
 from hotkeys import HotkeyListener
 from scheduler import ScheduleConfig, Scheduler
-from timing import next_whole_minute_text, parse_target, target_epoch_ns
+from timing import next_whole_minute_text, now_ns, parse_target, target_epoch_ns
+from timesync import TimeSyncResult, describe_offset, sync_and_apply
 
 BASE = Path(__file__).resolve().parent
 LOG_DIR = BASE / "logs"
@@ -105,6 +107,7 @@ class App:
         self.countdown_state = "idle"   # idle | running | zero
         self.confirm_info: winutil.WindowInfo | None = None
         self.confirm_button: winutil.WindowInfo | None = None
+        self.time_ready = False
         self._closing = False
 
         self._setup_window()
@@ -192,6 +195,11 @@ class App:
         self.date_var = tk.StringVar(value="")
         self._label(clock_left, "", font=(MONO, 40, "bold"), textvariable=self.clock_var).pack(anchor="w")
         self._label(clock_left, "", size=11, fg="#a9bccd", textvariable=self.date_var).pack(anchor="w", pady=(1, 2))
+        self.time_status_var = tk.StringVar(value="时间自检中…")
+        self.time_status_label = self._label(
+            clock_left, "", size=9, fg=AMBER, textvariable=self.time_status_var
+        )
+        self.time_status_label.pack(anchor="w")
 
         clock_right = tk.Frame(clock_card, bg=CARD)
         clock_right.pack(side="right", fill="y", padx=16, pady=10)
@@ -214,7 +222,7 @@ class App:
         row_target.pack(fill="x")
         self._label(row_target, "目标时间", 10, fg=MUTED, width=8, anchor="w").pack(side="left")
         saved_target = str(self.cfg.get("target") or "")
-        if not saved_target or target_epoch_ns(saved_target, time.time_ns()) is None:
+        if not saved_target or target_epoch_ns(saved_target, now_ns()) is None:
             saved_target = next_whole_minute_text()
         self.target_var = tk.StringVar(value=saved_target)
         self.target_entry = tk.Entry(
@@ -312,7 +320,7 @@ class App:
 
         footer = self._label(
             outer,
-            "系统时间：Windows 本地时钟（毫秒） · 到点操作：直接向「是(&Y)」按钮发送点击消息",
+            "时间：启动时自动按北京时间校准（不改系统时钟） · 到点操作：直接向「是(&Y)」按钮发送点击消息",
             8,
             fg="#5f7285",
         )
@@ -322,7 +330,7 @@ class App:
     def _tick(self) -> None:
         if self._closing:
             return
-        now = time.time_ns()
+        now = now_ns()
         dt = datetime.fromtimestamp(now / 1e9)
         self.clock_var.set(dt.strftime("%H:%M:%S.") + f"{dt.microsecond // 1000:03d}")
         weekday = "一二三四五六日"[dt.weekday()]
@@ -364,6 +372,47 @@ class App:
         bg, fg = colors.get(kind, colors["idle"])
         self.status_label.configure(text=text, bg=bg, fg=fg)
 
+    # ------------------------------------------------------------ time sync
+    def start_time_sync(self) -> None:
+        """启动时在后台查询北京时间并校准内部时钟；不阻塞窗口显示。"""
+        self.time_ready = False
+        self.time_status_var.set("时间自检中…")
+        self.time_status_label.configure(fg=AMBER)
+        self.toggle_btn.configure(state="disabled")
+        self._set_status("时间自检中…", "checking")
+        threading.Thread(target=self._time_sync_worker, name="beijing-time-sync", daemon=True).start()
+
+    def _time_sync_worker(self) -> None:
+        try:
+            result = sync_and_apply()
+        except Exception as exc:  # 网络/解析异常都不能阻止程序启动
+            result = TimeSyncResult(
+                ok=False,
+                detail=f"自检异常：{exc}",
+                checked_at_ns=now_ns(),
+            )
+        self.events.put({"type": "timesync", "result": result})
+
+    def _on_time_result(self, result: TimeSyncResult) -> None:
+        self.time_ready = True
+        self.toggle_btn.configure(state="normal")
+        if result.ok:
+            desc = describe_offset(result.offset_ms)
+            self.time_status_var.set(f"{desc} · {result.source}")
+            self.time_status_label.configure(fg="#86efac")
+            self._append_log(
+                f"北京时间自检：{desc}（北京时间 - 本机 = {result.offset_ms:+.0f}ms；"
+                f"{result.source}；往返 {result.rtt_ms:.0f}ms；{result.detail}）",
+                "ok",
+            )
+            if self.status_label.cget("text") == "时间自检中…":
+                self._set_status("就绪", "idle")
+        else:
+            self.time_status_var.set("时间自检失败 · 暂用本机时钟（可重启重试）")
+            self.time_status_label.configure(fg="#fca5a5")
+            self._append_log(f"北京时间自检失败：{result.detail}；暂用本机时钟。", "error")
+            self._set_status("校时失败 · 用本机时间", "error")
+
     def _append_log(self, text: str, level: str = "info") -> None:
         self.log_text.configure(state="normal")
         tag = level if level in ("warn", "error", "ok") else ""
@@ -399,7 +448,7 @@ class App:
         return out[:5]
 
     def _rounded_now(self) -> None:
-        now = datetime.now()
+        now = datetime.fromtimestamp(now_ns() / 1e9)
         text = now.strftime("%H:%M:%S.000")
         self.target_var.set(text)
         self.target_ns = None
@@ -484,7 +533,7 @@ class App:
             self._append_log("目标时间格式无效，应为 HH:MM:SS.mmm，例如 09:30:00.000", "error")
             self._set_status("目标格式错误", "error")
             return False
-        now = time.time_ns()
+        now = now_ns()
         target = target_epoch_ns(text, now)
         if target is None:
             self._append_log(f"目标 {text} 今天已经过去，请重新设定。", "error")
@@ -545,12 +594,16 @@ class App:
     def arm(self) -> None:
         if self.scheduler and self.scheduler.is_alive():
             return
+        if not self.time_ready:
+            self._append_log("正在与北京时间对时，请稍候再启动。", "warn")
+            self._set_status("时间自检中", "checking")
+            return
         if not self._apply_target():
             return
         target = self.target_ns
         if target is None:
             return
-        if target - time.time_ns() < 1_500_000_000:
+        if target - now_ns() < 1_500_000_000:
             self._append_log("距离目标不足 1.5 秒，请重新设定。", "error")
             self._set_status("目标太近", "error")
             return
@@ -654,6 +707,8 @@ class App:
             self._set_status(ev.get("text", ""), kind)
         elif typ == "fired":
             self._set_status(f"已按 Y {ev.get('err_ms', 0.0):+.2f}ms", "done")
+        elif typ == "timesync":
+            self._on_time_result(ev.get("result"))
         elif typ == "hotkey":
             if ev.get("action") == "arm":
                 self.arm()
@@ -728,6 +783,7 @@ def main() -> int:
     app = App(root)
     app._append_log("启动完成。请先打开委托确认窗，点“检测窗口”，输入时间后直接启动。", "ok")
     app._append_log(f"日志目录：{LOG_DIR}")
+    app.start_time_sync()
     root.mainloop()
     return 0
 
